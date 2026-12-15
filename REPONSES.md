@@ -31,6 +31,41 @@ Une image de 400 Mo pose plusieurs problèmes en production :
 
 ---
 
+# TP3 — Inspection continue & Sabotage
+
+## Étape A2.1 — Constats des patchs 1 à 3
+* **Patch 1 (`01-...`) :** bloqué par le job `security` (`gitleaks`) — détection d'un secret en clair dans `<fichier:ligne>`.
+* **Patch 2 (`02-...`) :** bloqué par le job `test` (`npm run lint` / `npm test`) — régression détectée dans `<fichier:ligne>`.
+* **Patch 3 (`03-...`) :** bloqué par le job `image` (`Trivy`) — dépendance vulnérable (`HIGH`/`CRITICAL`) ajoutée dans `package.json` / `package-lock.json`.
+
+## Étape A2.4 — Fiche d'incident (Patch 4 : `04-piege-qui-passe.patch`)
+* **Date / Commit :** `<sha du merge sabotage-04>`
+* **Symptôme en production :** la route `GET /excuses/random` répond en **HTTP 500** (`Internal Server Error`), tandis que `/health` et `/excuses` continuent de répondre en `200 OK`.
+* **Cause racine :** `<fichier et ligne exacte affichés par grep/diff sur patches/04-piege-qui-passe.patch>` (erreur déclenchée uniquement à l'exécution de `/excuses/random`, non couverte par les tests unitaires/e2e).
+* **Résolution immédiate :** rollback via le Deploy Hook Render vers le tag `sha-<ancien_sha>` précédent.
+* **Action préventive :** ajout d'un **smoke test** conteneurisé (`docker run` + Postgres + `curl -f http://localhost:3000/excuses/random`) avant le `docker push` vers GHCR.
+
+## Partie B — Sous le capot
+
+### 1. Épinglage par SHA vs tag mutable (`@v4`)
+Un tag Git (`@v4`) est **mutable** : si le compte du mainteneur ou le dépôt de l'action est compromis, l'attaquant peut déplacer le tag `@v4` vers un commit malveillant, qui sera exécuté automatiquement par tous les pipelines utilisant `@v4` (avec accès aux secrets du job). Un **SHA de commit complet** pointe vers un arbre Git immuable vérifié cryptographiquement : le code exécuté ne peut pas changer silencieusement.
+
+### 2. Faux positif vs faux négatif (`Trivy` / `gitleaks`)
+* **Faux positif :** `gitleaks` bloque un exemple de fausse clé API dans un fichier de test ou de documentation (`EXAMPLE_KEY=abc123...`), ou `Trivy` signale une CVE sur une fonction d'une bibliothèque jamais appelée par l'application.
+* **Faux négatif :** un vrai secret (token actif) n'est pas détecté par les règles regex de `gitleaks`, ou une vulnérabilité critique récente n'est pas encore dans la base `Trivy`.
+* **Le plus dangereux ici :** le **faux négatif**, car il laisse passer une faille critique ou un secret compromis jusqu'en production sans alerte, alors qu'un faux positif bloque temporairement le pipeline et se corrige après vérification.
+
+### 3. Tester l'image (`Trivy`) vs seulement le code source (`npm audit`)
+`npm audit` n'analyse que les dépendances déclarées dans `package-lock.json`. Or l'image finale embarque aussi un **système d'exploitation de base** (paquets Debian/Alpine, OpenSSL, libc, Node.js lui-même) qui peut contenir des failles critiques. Scanner l'image finale (`excuses:ci`) vérifie exactement l'artefact tel qu'il sera exécuté en production.
+
+### 4. Placement des garde-fous pour `/excuses/random`
+* **Avant build (`PR` & `push`) :** `gitleaks` (secrets), `lint` (syntaxe/style), `test` unitaire (logique isolée), `test:e2e` (contrat API).
+* **Après build, avant publication (`push` sur `main`) :** `Trivy` (CVE OS + dépendances prod dans l'image) et **Smoke test** (démarrage réel du conteneur avec PostgreSQL et appel HTTP `curl -f` sur `/health` et `/excuses/random` pour bloquer toute erreur 500 avant le `push` et le déploiement).
+
+### 5. Pourquoi chaque garde-fou des patchs 1 à 3 est irremplaçable
+* **Le secret (Patch 1)** compile et passe tous les tests fonctionnels : seul un scanner de motifs/entropie comme `gitleaks` peut l'intercepter.
+* **Le bug applicatif/lint (Patch 2)** n'est ni un secret ni une CVE connue : seuls l'analyse statique (`lint`) et les tests (`test`/`test:e2e`) détectent un comportement cassé.
+* **La dépendance vulnérable (Patch 3)** ne casse pas le code ni les tests et n'expose pas de secret : seule une base de vulnérabilités (`Trivy`) sait qu'une version précise d'un paquet contient une CVE `HIGH` ou `CRITICAL`.
 # TP2 — Partie B : Sous le capot
 
 ## 1. `actions/checkout` et `actions/setup-node`
